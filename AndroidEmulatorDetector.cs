@@ -1,239 +1,181 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+#if UNITY_ANDROID && !UNITY_EDITOR
+using System.Runtime.InteropServices;
+using System.Text;
 using UnityEngine;
+#endif
 
 public static class AndroidEmulatorDetector
 {
+    public const int DefaultThreshold = 50;
+
     public readonly struct DetectionResult
     {
         public readonly int Score;
         public readonly bool IsLikelyEmulator;
-        public readonly string[] Signals;
+        public readonly bool IsChromeOs;
+        public readonly bool IsPlayGamesPc;
+        public readonly IReadOnlyList<string> Signals;
 
-        public DetectionResult(int score, bool isLikelyEmulator, string[] signals)
+        public DetectionResult(int score, bool chromeOs, bool playGamesPc, string[] signals)
         {
             Score = score;
-            IsLikelyEmulator = isLikelyEmulator;
-            Signals = signals;
+            IsChromeOs = chromeOs;
+            IsPlayGamesPc = playGamesPc;
+            Signals = Array.AsReadOnly(signals);
+            IsLikelyEmulator = !chromeOs && !playGamesPc && score >= DefaultThreshold;
         }
     }
 
-    private const int EmulatorThreshold = 50;
+    private static DetectionResult? _cached;
 
-    public static bool IsEmulator(int threshold = EmulatorThreshold)
-    {
-        return Evaluate().Score >= threshold;
-    }
-
+    // Вызывать из главного потока Unity.
     public static DetectionResult Evaluate()
     {
+        if (!_cached.HasValue) _cached = Run();
+        return _cached.Value;
+    }
+
+    public static bool IsEmulator(int threshold = DefaultThreshold)
+    {
+        DetectionResult r = Evaluate();
+        return !r.IsChromeOs && !r.IsPlayGamesPc && r.Score >= threshold;
+    }
+
 #if UNITY_ANDROID && !UNITY_EDITOR
+    [DllImport("c")]
+    private static extern int __system_property_get(string name, byte[] value);
+
+    private static DetectionResult Run()
+    {
         int score = 0;
         var signals = new List<string>();
+        bool chromeOs = false, playGamesPc = false;
 
-        AddSignal(signals, ref score, CheckBuildProps(), 35, "build_props");
-        AddSignal(signals, ref score, CheckKernelAndCpu(), 30, "kernel_cpu");
-        AddSignal(signals, ref score, CheckEmulatorFiles(), 25, "emulator_files");
-        AddSignal(signals, ref score, CheckPackages(), 25, "emulator_packages");
-        AddSignal(signals, ref score, CheckTelephonySignals(), 15, "telephony");
-
-        return new DetectionResult(score, score >= EmulatorThreshold, signals.ToArray());
-#else
-        return new DetectionResult(0, false, Array.Empty<string>());
-#endif
-    }
-
-    private static void AddSignal(List<string> signals, ref int score, bool matched, int weight, string tag)
-    {
-        if (!matched) return;
-        score += weight;
-        signals.Add(tag);
-    }
-
-#if UNITY_ANDROID && !UNITY_EDITOR
-    private static bool CheckBuildProps()
-    {
-        try
-        {
-            using var build = new AndroidJavaClass("android.os.Build");
-
-            string product = SafeLower(GetStaticString(build, "PRODUCT"));
-            string manufacturer = SafeLower(GetStaticString(build, "MANUFACTURER"));
-            string brand = SafeLower(GetStaticString(build, "BRAND"));
-            string device = SafeLower(GetStaticString(build, "DEVICE"));
-            string model = SafeLower(GetStaticString(build, "MODEL"));
-            string hardware = SafeLower(GetStaticString(build, "HARDWARE"));
-            string fingerprint = SafeLower(GetStaticString(build, "FINGERPRINT"));
-
-            if (hardware.Contains("goldfish") || hardware.Contains("ranchu") || hardware.Contains("vbox86"))
-                return true;
-
-            if (model.Contains("sdk built for x86") || model.Contains("emulator") || model.Contains("droid4x"))
-                return true;
-
-            if (product.Contains("sdk_gphone") || product.Contains("vbox86p") || product.Contains("nox") || product.Contains("andy"))
-                return true;
-
-            if (manufacturer.Contains("genymotion") || manufacturer.Contains("tiantianvm") || manufacturer == "unknown")
-                return true;
-
-            if (brand.StartsWith("generic") || device.StartsWith("generic"))
-                return true;
-
-            if (fingerprint.Contains("generic") || fingerprint.Contains("vbox"))
-                return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.LogWarning($"[EmulatorDetector] CheckBuildProps failed: {ex.Message}");
-        }
-
-        return false;
-    }
-
-    private static bool CheckKernelAndCpu()
-    {
-        try
-        {
-            string[] paths = { "/proc/cpuinfo", "/proc/version" };
-            foreach (string path in paths)
-            {
-                if (!File.Exists(path)) continue;
-                string content = SafeLower(File.ReadAllText(path));
-                if (content.Contains("goldfish") || content.Contains("ranchu") || content.Contains("hypervisor"))
-                    return true;
-            }
-
-            using var sysProps = new AndroidJavaClass("android.os.SystemProperties");
-            string qemu = SafeLower(sysProps.CallStatic<string>("get", "ro.kernel.qemu", "0"));
-            if (qemu == "1")
-                return true;
-        }
-        catch (Exception ex)
-        {
-            Debug.LogWarning($"[EmulatorDetector] CheckKernelAndCpu failed: {ex.Message}");
-        }
-
-        return false;
-    }
-
-    private static bool CheckEmulatorFiles()
-    {
-        string[] paths =
-        {
-            "/dev/socket/qemud",
-            "/dev/qemu_pipe",
-            "/dev/socket/genyd",
-            "/dev/socket/baseband_genyd",
-            "/system/bin/nox-prop",
-            "/system/bin/noxd",
-            "/system/lib/libnoxd.so",
-            "/system/lib64/libnoxd.so",
-            "/fstab.vbox86",
-            "/init.vbox86.rc",
-            "/ueventd.android_x86.rc"
-        };
-
-        foreach (string path in paths)
+        void Check(string tag, int weight, Func<bool> test)
         {
             try
             {
-                if (File.Exists(path) || Directory.Exists(path))
-                    return true;
+                if (!test()) return;
+                score += weight;
+                signals.Add(tag);
             }
-            catch
+            catch (Exception ex)
             {
-                // SELinux
+                Debug.LogWarning($"[EmulatorDetector] {tag}: {ex.Message}");
             }
         }
 
-        return false;
-    }
+        // Сильные признаки: каждого достаточно
+        Check("qemu_prop", 60, () => Prop("ro.kernel.qemu") == "1" || Prop("ro.boot.qemu") == "1");
+        Check("virtual_hardware", 60, () => ContainsAny(Build("HARDWARE"), "goldfish", "ranchu", "vbox86"));
+        Check("sdk_build", 50, () =>
+            Build("PRODUCT").StartsWith("sdk") ||
+            ContainsAny(Build("PRODUCT"), "vbox86p") ||
+            ContainsAny(Build("MODEL"), "sdk built for", "android sdk", "emulator", "droid4x") ||
+            ContainsAny(Build("MANUFACTURER"), "genymotion", "tiantianvm"));
+        Check("emulator_files", 50, () => AnyExists(
+            "/dev/qemu_pipe", "/dev/goldfish_pipe", "/dev/socket/qemud",
+            "/dev/socket/genyd", "/dev/socket/baseband_genyd",
+            "/system/bin/nox-prop", "/system/bin/noxd",
+            "/fstab.vbox86", "/init.vbox86.rc"));
 
-    private static bool CheckPackages()
-    {
-        string[] packages =
-        {
-            "com.google.android.launcher.layouts.genymotion",
-            "com.bluestacks",
-            "com.bignox.app",
-            "com.microvirt.installer"
-        };
+        // Средние признаки: нужна комбинация
+        Check("x86_abi", 30, HasX86Abi);
+        Check("native_bridge", 30, HasNativeBridge);
+
+        // Слабые признаки
+        Check("generic_build", 15, () =>
+            Build("BRAND").StartsWith("generic") ||
+            Build("DEVICE").StartsWith("generic") ||
+            ContainsAny(Build("FINGERPRINT"), "generic", "vbox"));
+        Check("cpu_hypervisor", 15, () => File.ReadAllText("/proc/cpuinfo").Contains("hypervisor"));
+        Check("no_accelerometer", 15, HasNoAccelerometer);
 
         try
         {
-            using var unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-            using var activity = unityPlayer.GetStatic<AndroidJavaObject>("currentActivity");
-            using var packageManager = activity.Call<AndroidJavaObject>("getPackageManager");
-
-            foreach (string pkg in packages)
-            {
-                try
-                {
-                    using var intent = packageManager.Call<AndroidJavaObject>("getLaunchIntentForPackage", pkg);
-                    if (intent == null) continue;
-
-                    using var activities = packageManager.Call<AndroidJavaObject>("queryIntentActivities", intent, 0);
-                    if (activities != null && activities.Call<int>("size") > 0)
-                        return true;
-                }
-                catch
-                {
-                    //errors
-                }
-            }
+            chromeOs = HasFeature("org.chromium.arc") ||
+                       HasFeature("org.chromium.arc.device_management");
+            playGamesPc = HasFeature("com.google.android.play.feature.HPE_EXPERIENCE");
         }
         catch (Exception ex)
         {
-            Debug.LogWarning($"[EmulatorDetector] CheckPackages failed: {ex.Message}");
+            Debug.LogWarning($"[EmulatorDetector] features: {ex.Message}");
         }
 
+        return new DetectionResult(score, chromeOs, playGamesPc, signals.ToArray());
+    }
+
+    private static string Prop(string name)
+    {
+        var buffer = new byte[92]; // PROP_VALUE_MAX
+        int length = __system_property_get(name, buffer);
+        return length > 0 ? Encoding.UTF8.GetString(buffer, 0, length) : string.Empty;
+    }
+
+    private static string Build(string field)
+    {
+        using var build = new AndroidJavaClass("android.os.Build");
+        return (build.GetStatic<string>(field) ?? string.Empty).ToLowerInvariant();
+    }
+
+    private static bool ContainsAny(string value, params string[] needles)
+    {
+        foreach (string needle in needles)
+            if (value.Contains(needle)) return true;
         return false;
     }
 
-    private static bool CheckTelephonySignals()
+    private static bool AnyExists(params string[] paths)
     {
-        try
-        {
-            using var build = new AndroidJavaClass("android.os.Build");
-            string radio = build.CallStatic<string>("getRadioVersion");
-
-            using var unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-            using var activity = unityPlayer.GetStatic<AndroidJavaObject>("currentActivity");
-            using var telephony = activity.Call<AndroidJavaObject>("getSystemService", "phone");
-            if (telephony == null) return false;
-
-            string operatorName = SafeLower(telephony.Call<string>("getNetworkOperatorName"));
-            if (operatorName.Contains("android") || operatorName == "unknown")
-                return true;
-
-            if (string.IsNullOrWhiteSpace(radio) && string.IsNullOrEmpty(operatorName))
-                return true;
-        }
-        catch
-        {
-            // tablet
-        }
-
+        foreach (string path in paths)
+            if (File.Exists(path) || Directory.Exists(path)) return true;
         return false;
     }
 
-    private static string GetStaticString(AndroidJavaClass cls, string fieldName)
+    private static bool HasX86Abi()
     {
-        try
-        {
-            return cls.GetStatic<string>(fieldName) ?? string.Empty;
-        }
-        catch
-        {
-            return string.Empty;
-        }
+        return Prop("ro.product.cpu.abilist").Contains("x86");
     }
 
-    private static string SafeLower(string value)
+    private static bool HasNativeBridge()
     {
-        return string.IsNullOrEmpty(value) ? string.Empty : value.ToLowerInvariant();
+        string bridge = Prop("ro.dalvik.vm.native.bridge");
+        if (bridge.Length > 0 && bridge != "0") return true;
+
+        return AnyExists(
+            "/system/lib/libhoudini.so", "/system/lib64/libhoudini.so",
+            "/system/lib/libndk_translation.so", "/system/lib64/libndk_translation.so");
+    }
+
+    private static AndroidJavaObject Activity()
+    {
+        using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+        return player.GetStatic<AndroidJavaObject>("currentActivity");
+    }
+
+    private static bool HasFeature(string feature)
+    {
+        using var activity = Activity();
+        using var pm = activity.Call<AndroidJavaObject>("getPackageManager");
+        return pm.Call<bool>("hasSystemFeature", feature);
+    }
+
+    private static bool HasNoAccelerometer()
+    {
+        using var activity = Activity();
+        using var manager = activity.Call<AndroidJavaObject>("getSystemService", "sensor");
+        if (manager == null) return false;
+
+        using var sensor = manager.Call<AndroidJavaObject>("getDefaultSensor", 1); // TYPE_ACCELEROMETER
+        return sensor == null;
+    }
+#else
+    private static DetectionResult Run()
+    {
+        return new DetectionResult(0, false, false, Array.Empty<string>());
     }
 #endif
 }
